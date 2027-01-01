@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>PC sound</title>
+<style nonce="{{NONCE}}">
+:root { --bg:#f2f3f7; --card:#fff; --ink:#15171c; --soft:#5c6270; --line:#dcdfe6; --blue:#1f5fd6; --ok:#14804a; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111317; --card:#1d2026; --ink:#f0f1f4; --soft:#a8adb8; --line:#343841; --blue:#3b78ea; --ok:#4ac97e; } }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:17px/1.4 -apple-system,system-ui,"Segoe UI",sans-serif; -webkit-text-size-adjust:100%; }
+main { max-width:480px; margin:0 auto; padding:max(20px,env(safe-area-inset-top)) 16px 32px; }
+h1 { font-size:22px; margin:8px 0 4px; }
+#detail { color:var(--soft); margin:0 0 20px; min-height:48px; }
+button { display:block; width:100%; min-height:56px; border:0; border-radius:14px; background:var(--blue); color:#fff; font-family:inherit; font-size:18px; font-weight:600; touch-action:manipulation; }
+button:active { opacity:.75; } button:disabled { opacity:.45; }
+button.stop { background:transparent; color:var(--ink); border:1px solid var(--line); }
+section { background:var(--card); border-radius:16px; padding:16px; margin-top:16px; }
+.meter { height:8px; border-radius:4px; background:var(--line); overflow:hidden; margin:20px 0; } .meter i { display:block; height:100%; width:100%; background:var(--ok); transform:scaleX(0); transform-origin:left; }
+label { display:flex; gap:12px; align-items:center; min-height:44px; } input { width:22px; height:22px; flex:none; accent-color:var(--blue); }
+.note { color:var(--soft); font-size:14px; margin:8px 0 0; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title" role="status">Connecting</h1>
+<p id="detail"></p>
+<button id="go" disabled>Play PC sound here</button>
+<div class="meter" aria-hidden="true"><i id="level"></i></div>
+<section>
+  <label><input type="checkbox" id="smooth"> Smoother sound, more delay</label>
+  <p class="note">Turn this on if the sound crackles or cuts out.</p>
+</section>
+<p class="note">Keep this page open and the screen on. Use the iPhone's side buttons for volume.</p>
+</main>
+<script nonce="{{NONCE}}">
+'use strict';
+const $ = id => document.getElementById(id);
+const HOLD = { quick: 0.12, smooth: 0.45 };
+let ctx = null, node = null, meter = null, on = false, stream = null, lock = null, stats = {}, pc = 'your PC';
+const say = (title, detail) => { $('title').textContent = title; $('detail').textContent = detail || ''; };
+const call = (path, options = {}) => fetch(path, { credentials: 'same-origin', cache: 'no-store', ...options, headers: { 'X-Listen': '1' } });
+const hold = () => $('smooth').checked ? HOLD.smooth : HOLD.quick;
+
+async function start() {
+  const code = location.pathname.startsWith('/p/') ? location.pathname.slice(3) : '';
+  try {
+    let r = await call('/api/hello');
+    if (r.status === 401 && code) {
+      const p = await call('/api/pair', { method: 'POST', body: code });
+      if (!p.ok) return say('Not connected', await p.text());
+      r = await call('/api/hello');
+      if (r.status === 401) return say('Not connected', 'Safari did not save the pairing. Turn off Private Browsing and scan the code again.');
+    }
+    if (!r.ok) return say('Not connected', await r.text());
+    pc = decodeURIComponent(r.headers.get('X-Pc') || pc);
+    history.replaceState(null, '', '/');
+    say('Ready', 'Tap the button to hear ' + pc + ' on this iPhone.');
+    $('go').disabled = false;
+  } catch (e) { say('Not connected', 'The PC didn\'t answer. Check that Play on iPhone is on, then reload this page.'); }
+}
+
+async function play() {
+  on = true;
+  $('go').textContent = 'Stop'; $('go').className = 'stop';
+  say('Starting');
+  // Without this, the iPhone's silent switch mutes web pages.
+  try { navigator.audioSession.type = 'playback'; } catch (e) { }
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  ctx.resume();                         // must happen during the tap
+  ctx.onstatechange = () => { if (on && ctx && ctx.state !== 'running') paused(); };
+  keepAwake();
+  try { await ctx.audioWorklet.addModule('/player.js'); }
+  catch (e) { stop(); return say('This iPhone can\'t play it', 'Update iOS, then open this page in Safari.'); }
+  let wait = 300;
+  while (on) {
+    const began = Date.now();
+    try { await listen(); } catch (e) { if (e.final) { stop(); return say('Not connected', e.message); } }
+    if (!on) return;
+    wait = Date.now() - began > 5000 ? 300 : Math.min(wait * 1.6, 4000);
+    say('Reconnecting', 'Looking for ' + pc + '.');
+    await new Promise(done => setTimeout(done, wait));
+  }
+}
+
+async function listen() {
+  const mine = stream = new AbortController();
+  let quiet = setTimeout(() => mine.abort(), 8000);
+  try {
+    const r = await call('/api/sound', { signal: mine.signal });
+    if (!r.ok) { const e = new Error(await r.text()); e.final = r.status === 401; throw e; }
+    if (node) node.disconnect();
+    const fresh = node = new AudioWorkletNode(ctx, 'player', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { rate: +r.headers.get('X-Rate') || 48000, hold: hold() } });
+    fresh.port.onmessage = e => { stats = e.data; };
+    meter = ctx.createAnalyser(); meter.fftSize = 1024;
+    fresh.connect(meter); meter.connect(ctx.destination);
+    if (ctx.state === 'running') say('Playing', 'You\'re hearing ' + pc + '.'); else paused();
+    draw();
+    const reader = r.body.getReader();
+    let rest = new Uint8Array(0);
+    for (let p; !(p = await reader.read()).done;) {
+      clearTimeout(quiet); quiet = setTimeout(() => mine.abort(), 5000);
+      const all = new Uint8Array(rest.length + p.value.length);
+      all.set(rest); all.set(p.value, rest.length);
+      const whole = all.length - all.length % 4;       // network pieces can split a sample
+      rest = all.slice(whole);
+      const pcm = all.buffer.slice(0, whole);
+      if (whole) fresh.port.postMessage(pcm, [pcm]);
+    }
+  } finally { clearTimeout(quiet); }
+}
+
+function paused() {
+  say('Paused by the iPhone', 'Tap Continue.');
+  $('go').textContent = 'Continue'; $('go').className = '';
+}
+function stop() {
+  on = false;
+  if (stream) stream.abort();
+  if (node) node.disconnect();
+  if (ctx) ctx.close();
+  if (lock) lock.release().catch(() => {});
+  ctx = node = meter = lock = null;
+  $('go').textContent = 'Play PC sound here'; $('go').className = '';
+  say('Stopped', 'Tap the button to hear ' + pc + ' again.');
+}
+$('go').onclick = async () => {
+  if (!on) return play();
+  if (ctx && ctx.state !== 'running') {
+    await ctx.resume();
+    if (ctx.state === 'running') { $('go').textContent = 'Stop'; $('go').className = 'stop'; say('Playing', 'You\'re hearing ' + pc + '.'); }
+    return;
+  }
+  stop();
+};
+$('smooth').onchange = () => { if (node) node.port.postMessage({ hold: hold() }); };
+async function keepAwake() { try { lock = await navigator.wakeLock.request('screen'); } catch (e) { } }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && on) { keepAwake(); if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {}); } });
+
+let drawing = false;
+function draw() {
+  if (drawing) return;
+  drawing = true;
+  const data = new Float32Array(1024);
+  (function frame() {
+    let peak = 0;
+    if (meter) { meter.getFloatTimeDomainData(data); for (const v of data) peak = Math.max(peak, Math.abs(v)); }
+    $('level').style.transform = 'scaleX(' + Math.min(1, Math.sqrt(peak)).toFixed(3) + ')';
+    if (on) requestAnimationFrame(frame); else drawing = false;
+  })();
+}
+start();
+</script>
+</body>
+</html>

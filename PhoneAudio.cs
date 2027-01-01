@@ -1,5 +1,6 @@
 // Phone Audio: makes this PC act as a Bluetooth speaker for a phone.
 // The phone's sound comes out of whatever the PC's default output is.
+// "Play PC sound on iPhone" goes the other way, over Wi-Fi: see the reverse folder.
 // Uses the Windows AudioPlaybackConnection API (Windows 10 2004 and later).
 // Written for the C# 5 compiler that ships with Windows, so nothing needs installing.
 
@@ -10,6 +11,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -24,25 +26,51 @@ using Windows.Media.Devices;
 [assembly: AssemblyTitle("Phone Audio")]
 [assembly: AssemblyProduct("Phone Audio")]
 [assembly: AssemblyDescription("Hear your iPhone through the headphones plugged into your PC")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class Program
 {
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--firewall-add") return Firewall.Apply(true);
+        if (args.Length == 1 && args[0] == "--firewall-remove") return Firewall.Apply(false);
+        Options.Read(args);
         bool first;
-        using (new Mutex(true, "PhoneAudioReceiver.SingleInstance", out first))
+        using (new Mutex(true, "PhoneAudioReceiver.SingleInstance" + (Options.Test ? "." + Options.Port : ""), out first))
         {
             if (!first)
             {
                 MessageBox.Show("Phone Audio is already running. Look for it in the system tray.", "Phone Audio");
-                return;
+                return 0;
             }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
+        }
+        return 0;
+    }
+}
+
+// For the tests only: a copy that never touches Bluetooth and that only this PC can reach.
+// --test <folder> [--port <n>] [--device <audio output id>] [--reverse]
+static class Options
+{
+    public static bool Test, Reverse;
+    public static int Port = 47830;
+    public static string Device;
+    public static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAudio");
+
+    public static void Read(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            string next = i + 1 < args.Length ? args[i + 1] : null;
+            if (args[i] == "--test" && next != null) { Test = true; Data = next; }
+            else if (args[i] == "--port" && next != null) int.TryParse(next, out Port);
+            else if (args[i] == "--device") Device = next;
+            else if (args[i] == "--reverse") Reverse = true;
         }
     }
 }
@@ -126,6 +154,12 @@ class MainForm : Form
     readonly Button mainButton = new Button();
     readonly Button pairButton = new Button();
     readonly Button outputButton = new Button();
+    readonly Button reverseButton = new Button();
+    readonly Button forgetButton = new Button();
+    readonly Label outputTitle = new Label();
+    readonly Label hint = new Label();
+    readonly PictureBox qr = new PictureBox();
+    readonly System.Windows.Forms.Timer reverseTimer = new System.Windows.Forms.Timer();
     readonly NotifyIcon tray = new NotifyIcon();
 
     readonly List<PhoneItem> phones = new List<PhoneItem>();
@@ -147,7 +181,7 @@ class MainForm : Form
         Log.Reset();
         SuspendLayout();
         AutoScaleMode = AutoScaleMode.None;   // Place() scales every control instead
-        ClientSize = new System.Drawing.Size(Px(420), Px(384));
+        ClientSize = new System.Drawing.Size(Px(420), Px(438));
         Text = "Phone Audio";
         BackColor = Back;
         ForeColor = Text1;
@@ -181,28 +215,39 @@ class MainForm : Form
         Place(pairButton, 216, 222, 180, 42);
         pairButton.Click += delegate { OpenSettings("ms-settings:bluetooth"); };
 
-        Label outputTitle = new Label();
+        StyleButton(reverseButton, false);
+        reverseButton.Click += delegate { if (reversed) EndReverse(); else StartReverse(); };
+
+        StyleButton(forgetButton, false);
+        forgetButton.Text = "Forget phones";
+        Place(forgetButton, 216, 430, 180, 42);
+        forgetButton.Click += OnForget;
+
+        Place(qr, 92, 184, 236, 236);
+        qr.AccessibleName = "QR code to scan with the iPhone";
+        reverseTimer.Interval = 2000;
+        reverseTimer.Tick += delegate { Render(); };
+
         outputTitle.Text = "Sound plays through";
         outputTitle.ForeColor = Text2;
-        Place(outputTitle, 24, 290, 260, 22);
+        Place(outputTitle, 24, 344, 260, 22);
 
         outputName.Text = "Checking...";
         outputName.AutoEllipsis = true;
-        Place(outputName, 24, 312, 262, 24);
+        Place(outputName, 24, 366, 262, 24);
 
         StyleButton(outputButton, false);
         outputButton.Text = "Change";
-        Place(outputButton, 296, 298, 100, 36);
+        Place(outputButton, 296, 352, 100, 36);
         outputButton.Click += delegate { OpenSettings("ms-settings:sound"); };
 
-        Label hint = new Label();
         hint.Text = "Keep this app running while you listen. Minimize to hide it in the tray.";
         hint.Font = new Font("Segoe UI", 8.25F);
         hint.ForeColor = Text2;
-        Place(hint, 24, 350, 380, 20);
 
         Controls.AddRange(new Control[] { title, detail, phoneList, mainButton, pairButton,
-                                          outputTitle, outputName, outputButton, hint });
+                                          reverseButton, forgetButton, qr, outputTitle, outputName, outputButton, hint });
+        LayOut();
         ResumeLayout(false);
 
         tray.Text = "Phone Audio";
@@ -227,6 +272,8 @@ class MainForm : Form
         {
             MediaDevice.DefaultAudioRenderDeviceChanged += OnDefaultOutputChanged;
             await ShowOutputAsync();
+            if (Options.Reverse) StartReverse();
+            if (Options.Test) { Settle(); return; }
             await FindRadioAsync();
             StartWatcher();
         }
@@ -241,6 +288,8 @@ class MainForm : Form
     void OnClosing(object sender, FormClosingEventArgs e)
     {
         closing = true;
+        reverseTimer.Stop();
+        if (server != null) server.Stop();
         MediaDevice.DefaultAudioRenderDeviceChanged -= OnDefaultOutputChanged;
         if (radio != null) radio.StateChanged -= OnRadioChanged;
         if (watcher != null) { try { watcher.Stop(); } catch { } }
@@ -322,7 +371,7 @@ class MainForm : Form
         if (phones.Count > 0)
             phoneList.SelectedItem = selected != null && phones.Contains(selected) ? selected : phones[0];
 
-        if (enumerated && phones.Count == 1 && connection == null && !connecting && !userDisconnected && BluetoothOn)
+        if (enumerated && phones.Count == 1 && connection == null && !connecting && !userDisconnected && !reversed && BluetoothOn)
             Connect(phones[0]);
         else
             Settle();
@@ -451,6 +500,171 @@ class MainForm : Form
         Log.Write("Output: " + name);
     }
 
+    // ---------- the other way round: PC sound on the iPhone ----------
+
+    // An iPhone can't be a Bluetooth speaker for a PC, so this direction uses Wi-Fi and a page in Safari.
+    enum Reverse { Checking, NeedsPermission, On, Failed }
+
+    bool reversed;
+    Reverse reverse;
+    PhoneItem reconnect;        // the phone that was connected before, to go back to
+    ListenServer server;
+    string shownUrl;
+
+    async void StartReverse()
+    {
+        // With Bluetooth audio still connected, the iPhone would send the PC's sound straight back: an echo.
+        reconnect = current;
+        DropConnection();
+        problem = "";
+        reversed = true;
+        reverse = Reverse.Checking;
+        LayOut();
+        Render();
+        bool allowed = Options.Test || await Task.Run(() => Firewall.IsAllowed());
+        if (!reversed || closing || reverse != Reverse.Checking) return;
+        if (allowed) Listen(); else { reverse = Reverse.NeedsPermission; Render(); }
+    }
+
+    async void AllowAndListen()
+    {
+        if (reverse == Reverse.Failed) { Listen(); return; }
+        mainButton.Enabled = false;
+        bool ok = await Task.Run(() => Firewall.Ask(true));
+        mainButton.Enabled = true;
+        if (!reversed || closing) return;
+        if (ok) Listen();
+        else { problem = "Windows didn't get a Yes, so your iPhone can't reach this PC yet."; Render(); }
+    }
+
+    void Listen()
+    {
+        problem = "";
+        try
+        {
+            Pairing pairing = new Pairing(Options.Data);
+            ListenServer s = new ListenServer(pairing, new PcSound(Options.Device), delegate { OnUi(delegate { if (reversed) Render(); }); });
+            s.Start(Options.Test ? IPAddress.Loopback : IPAddress.Any, Options.Port);
+            server = s;
+            reverse = Reverse.On;
+            reverseTimer.Start();
+        }
+        catch (Exception ex)
+        {
+            Log.Write("Play on iPhone failed: " + ex);
+            problem = ex.Message;
+            reverse = Reverse.Failed;
+        }
+        Render();
+    }
+
+    void EndReverse()
+    {
+        reversed = false;
+        reverseTimer.Stop();
+        ListenServer old = server;
+        server = null;
+        if (old != null) Task.Run(() => old.Stop());
+        problem = "";
+        shownUrl = null;
+        LayOut();
+        PhoneItem phone = reconnect;
+        reconnect = null;
+        if (phone != null && phones.Contains(phone) && BluetoothOn) Connect(phone); else PhonesChanged();
+    }
+
+    void OnForget(object sender, EventArgs e)
+    {
+        if (server == null) return;
+        if (MessageBox.Show(this, "Forget every iPhone that can listen to this PC? They will need to scan the code again.", "Phone Audio",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        server.ForgetPhones();
+        Render();
+    }
+
+    string ListenUrl()
+    {
+        LocalAddress a = LocalAddress.All().FirstOrDefault(x => !x.Bluetooth);
+        if (!Options.Test && a == null) return null;
+        return "https://" + (Options.Test ? "127.0.0.1" : a.Address.ToString()) + ":" + server.Port + "/p/" + server.PairCode();
+    }
+
+    void RenderReverse()
+    {
+        Color dot = Grey;
+        bool scan = false;
+        switch (reverse)
+        {
+            case Reverse.Checking:
+                title.Text = "Getting ready";
+                detail.Text = "Checking that your iPhone can reach this PC.";
+                break;
+            case Reverse.NeedsPermission:
+                title.Text = "One permission first";
+                detail.Text = "Windows Firewall blocks your iPhone from reaching this PC.\n" +
+                              "Choose Allow, then Yes when Windows asks. It covers only this app, and only devices on your own network.";
+                mainButton.Text = "Allow";
+                dot = Amber;
+                break;
+            case Reverse.Failed:
+                title.Text = "That didn't start";
+                detail.Text = "Try again, or restart Phone Audio.";
+                mainButton.Text = "Try again";
+                dot = Amber;
+                break;
+            case Reverse.On:
+                if (server.Listening > 0)
+                {
+                    title.Text = "Playing on your iPhone";
+                    detail.Text = "Everything this PC plays is also heard on the iPhone.\n" +
+                                  "Keep the page open in Safari, and use the iPhone's side buttons for its volume.";
+                    dot = Green;
+                    break;
+                }
+                string url = ListenUrl();
+                dot = Amber;
+                if (url == null)
+                {
+                    title.Text = "No Wi-Fi";
+                    detail.Text = "Connect this PC to the same Wi-Fi as your iPhone.";
+                    break;
+                }
+                scan = true;
+                title.Text = "Scan with your iPhone";
+                detail.Text = "1.  On the same Wi-Fi, point the camera here.\n" +
+                              "2.  Safari warning? Show Details > visit this website.\n" +
+                              "3.  Tap Play PC sound here.";
+                if (url != shownUrl)
+                {
+                    shownUrl = url;
+                    Bitmap picture = new Bitmap(qr.Width, qr.Height);
+                    using (Graphics g = Graphics.FromImage(picture)) Qr.Paint(g, new Rectangle(0, 0, picture.Width, picture.Height), Qr.Encode(url));
+                    Image before = qr.Image;
+                    qr.Image = picture;
+                    if (before != null) before.Dispose();
+                    if (Options.Test) File.WriteAllText(Path.Combine(Options.Data, "test-url.txt"), url);
+                }
+                break;
+        }
+        if (problem.Length > 0) detail.Text = problem + "\n" + detail.Text;
+        qr.Visible = scan;
+        mainButton.Visible = reverse == Reverse.NeedsPermission || reverse == Reverse.Failed;
+        forgetButton.Visible = server != null && server.Phones > 0;
+        reverseButton.Text = "Stop and go back";
+        ShowDot(dot);
+    }
+
+    // Moves the shared controls into place for the direction in use.
+    void LayOut()
+    {
+        ClientSize = new System.Drawing.Size(Px(420), Px(reversed ? 520 : 438));
+        Place(reverseButton, 24, reversed ? 430 : 274, reversed ? 180 : 372, 42);
+        Place(hint, 24, reversed ? 488 : 404, 380, 20);
+        foreach (Control c in new Control[] { outputTitle, outputName, outputButton }) c.Visible = !reversed;
+        if (reversed) { pairButton.Visible = false; phoneList.Visible = false; }
+        else { qr.Visible = false; forgetButton.Visible = false; }
+    }
+
     // ---------- screen ----------
 
     // Works out which view matches reality, unless a connection attempt is under way.
@@ -470,6 +684,8 @@ class MainForm : Form
 
     void Render()
     {
+        if (reversed) { RenderReverse(); return; }
+        reverseButton.Text = "Play PC sound on iPhone";
         Color dot = Grey;
         string button = "Connect";
         bool enabled = true;
@@ -533,6 +749,11 @@ class MainForm : Form
         phoneList.Visible = phones.Count > 1;
         phoneList.Enabled = view == View.Ready || view == View.Waiting;
 
+        ShowDot(dot);
+    }
+
+    void ShowDot(Color dot)
+    {
         if (dotColor != dot)
         {
             dotColor = dot;
@@ -555,11 +776,12 @@ class MainForm : Form
         using (SolidBrush b = new SolidBrush(dotColor))
             e.Graphics.FillEllipse(b, 26 * s, title.Top + (title.Height - 12 * s) / 2, 12 * s, 12 * s);
         using (Pen p = new Pen(Color.FromArgb(52, 56, 65)))
-            e.Graphics.DrawLine(p, 24 * s, 278 * s, 396 * s, 278 * s);
+            if (!reversed) e.Graphics.DrawLine(p, 24 * s, 332 * s, 396 * s, 332 * s);
     }
 
     async void OnMainButton(object sender, EventArgs e)
     {
+        if (reversed) { AllowAndListen(); return; }
         if (view == View.BluetoothOff)
         {
             try
