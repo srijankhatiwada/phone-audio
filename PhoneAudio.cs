@@ -137,6 +137,9 @@ class MainForm : Form
     string problem = "";
     bool enumerated;
     bool userDisconnected;
+    bool connecting;              // an attempt is under way, including the pauses between tries
+    int attempt;
+    DateTime lastDrop = DateTime.MinValue;
     bool closing;
 
     public MainForm()
@@ -319,7 +322,7 @@ class MainForm : Form
         if (phones.Count > 0)
             phoneList.SelectedItem = selected != null && phones.Contains(selected) ? selected : phones[0];
 
-        if (enumerated && phones.Count == 1 && connection == null && !userDisconnected && BluetoothOn)
+        if (enumerated && phones.Count == 1 && connection == null && !connecting && !userDisconnected && BluetoothOn)
             Connect(phones[0]);
         else
             Settle();
@@ -327,50 +330,72 @@ class MainForm : Form
 
     // ---------- the audio connection ----------
 
+    // The phone needs a moment to let go of an old connection. Opening a new one sooner fails
+    // with "a device attached to the system is not functioning".
+    static readonly TimeSpan Breather = TimeSpan.FromSeconds(2.5);
+    const int MaxTries = 3;
+
     async void Connect(PhoneItem phone)
     {
         userDisconnected = false;
         problem = "";
-        AudioPlaybackConnection c = connection;
-        try
+        int mine = ++attempt;
+        connecting = true;
+        for (int tries = 1; ; tries++)
         {
-            if (c == null || current != phone)
+            bool again = false;
+            AudioPlaybackConnection c = connection;
+            try
             {
-                DropConnection();
-                c = AudioPlaybackConnection.TryCreateFromId(phone.Id);
-                if (c == null) throw new InvalidOperationException("Windows could not open this phone for audio.");
-                connection = c;
-                current = phone;
-                c.StateChanged += OnConnectionChanged;
-                Refresh(View.Connecting);
-                await c.StartAsync();
-                Log.Write("Receiver started for " + phone.Name);
+                if (c == null || current != phone)
+                {
+                    DropConnection(true);
+                    current = phone;
+                    Refresh(View.Connecting);
+                    TimeSpan wait = lastDrop + Breather - DateTime.UtcNow;
+                    if (wait > TimeSpan.Zero) await Task.Delay(wait);
+                    if (mine != attempt || closing) return;      // cancelled meanwhile
+                    c = AudioPlaybackConnection.TryCreateFromId(phone.Id);
+                    if (c == null) throw new InvalidOperationException("Windows could not open this phone for audio.");
+                    connection = c;
+                    c.StateChanged += OnConnectionChanged;
+                    await c.StartAsync();
+                    Log.Write("Receiver started for " + phone.Name);
+                }
+                else Refresh(View.Connecting);
+
+                if (mine != attempt || closing) return;
+                AudioPlaybackConnectionOpenResult result = await c.OpenAsync();
+                if (mine != attempt || closing) return;
+                Log.Write("Open result: " + result.Status +
+                          (result.ExtendedError == null ? "" : " (" + result.ExtendedError.Message + ")"));
+
+                switch (result.Status)
+                {
+                    case AudioPlaybackConnectionOpenResultStatus.Success: break;
+                    case AudioPlaybackConnectionOpenResultStatus.RequestTimedOut:
+                        problem = "The phone didn't answer."; break;
+                    case AudioPlaybackConnectionOpenResultStatus.DeniedBySystem:
+                        problem = "Windows refused the connection."; break;
+                    default:
+                        problem = "The connection didn't go through.";
+                        again = tries < MaxTries; break;
+                }
+                if (c.State == AudioPlaybackConnectionState.Opened) { problem = ""; again = false; }
             }
-            else Refresh(View.Connecting);
-
-            AudioPlaybackConnectionOpenResult result = await c.OpenAsync();
-            if (connection != c) return;   // disconnected meanwhile
-            Log.Write("Open result: " + result.Status +
-                      (result.ExtendedError == null ? "" : " (" + result.ExtendedError.Message + ")"));
-
-            switch (result.Status)
+            catch (Exception ex)
             {
-                case AudioPlaybackConnectionOpenResultStatus.Success: break;
-                case AudioPlaybackConnectionOpenResultStatus.RequestTimedOut:
-                    problem = "The phone didn't answer."; break;
-                case AudioPlaybackConnectionOpenResultStatus.DeniedBySystem:
-                    problem = "Windows refused the connection."; break;
-                default:
-                    problem = "The connection didn't go through."; break;
+                Log.Write("Connect failed: " + ex);
+                if (mine != attempt) return;
+                DropConnection(true);
+                problem = ex.Message;
             }
+            if (!again) break;
+            Log.Write("Trying again");
+            problem = "";
+            DropConnection(true);
         }
-        catch (Exception ex)
-        {
-            Log.Write("Connect failed: " + ex);
-            if (c != null && connection != c) return;
-            DropConnection();
-            problem = ex.Message;
-        }
+        connecting = false;
         if (view == View.Connecting) view = View.Ready;
         Settle();
     }
@@ -390,12 +415,14 @@ class MainForm : Form
         });
     }
 
-    void DropConnection()
+    void DropConnection(bool keepTrying = false)
     {
+        if (!keepTrying) { attempt++; connecting = false; }
         AudioPlaybackConnection c = connection;
         connection = null;
         current = null;
         if (c == null) return;
+        lastDrop = DateTime.UtcNow;
         try { c.StateChanged -= OnConnectionChanged; c.Dispose(); }
         catch (Exception ex) { Log.Write("Dispose: " + ex.Message); }
     }
@@ -432,8 +459,9 @@ class MainForm : Form
         if (radio == null) view = View.NoAdapter;
         else if (!BluetoothOn) view = View.BluetoothOff;
         else if (phones.Count == 0) view = enumerated ? View.NoPhone : View.Starting;
+        else if (connection != null && connection.State == AudioPlaybackConnectionState.Opened) view = View.Connected;
+        else if (connecting) view = View.Connecting;
         else if (connection == null) view = View.Ready;
-        else if (connection.State == AudioPlaybackConnectionState.Opened) view = View.Connected;
         else if (view != View.Connecting) view = View.Waiting;
         Render();
     }
@@ -491,7 +519,8 @@ class MainForm : Form
                 break;
             case View.Connected:
                 title.Text = "Connected";
-                detail.Text = "Play something on " + name + " and you'll hear it on this PC.";
+                detail.Text = "Play something on " + name + " and you'll hear it on this PC.\n" +
+                              "No sound? On the iPhone, open Control Center, tap the AirPlay icon and pick " + Environment.MachineName + ".";
                 button = "Disconnect";
                 dot = Green;
                 break;
