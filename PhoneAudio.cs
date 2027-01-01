@@ -26,8 +26,8 @@ using Windows.Media.Devices;
 [assembly: AssemblyTitle("Phone Audio")]
 [assembly: AssemblyProduct("Phone Audio")]
 [assembly: AssemblyDescription("Hear your iPhone through the headphones plugged into your PC")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Program
 {
@@ -37,12 +37,15 @@ static class Program
         if (args.Length == 1 && args[0] == "--firewall-add") return Firewall.Apply(true);
         if (args.Length == 1 && args[0] == "--firewall-remove") return Firewall.Apply(false);
         Options.Read(args);
+        if (!Options.Test && AppIdentity.Relaunch()) return 0;
         bool first;
         using (new Mutex(true, "PhoneAudioReceiver.SingleInstance" + (Options.Test ? "." + Options.Port : ""), out first))
         {
             if (!first)
             {
-                MessageBox.Show("Phone Audio is already running. Look for it in the system tray.", "Phone Audio");
+                // Windows also starts the app when a call arrives, so this must never stop to show a message.
+                EventWaitHandle other;
+                if (EventWaitHandle.TryOpenExisting(MainForm.ShowSignal, out other)) using (other) other.Set();
                 return 0;
             }
             Application.EnableVisualStyles();
@@ -57,7 +60,7 @@ static class Program
 // --test <folder> [--port <n>] [--device <audio output id>] [--reverse]
 static class Options
 {
-    public static bool Test, Reverse;
+    public static bool Test, Reverse, Calls, CallPicture;
     public static int Port = 47830;
     public static string Device;
     public static string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PhoneAudio");
@@ -71,6 +74,8 @@ static class Options
             else if (args[i] == "--port" && next != null) int.TryParse(next, out Port);
             else if (args[i] == "--device") Device = next;
             else if (args[i] == "--reverse") Reverse = true;
+            else if (args[i] == "--calls") Calls = true;
+            else if (args[i] == "--call-picture") CallPicture = true;
         }
     }
 }
@@ -156,6 +161,12 @@ class MainForm : Form
     readonly Button outputButton = new Button();
     readonly Button reverseButton = new Button();
     readonly Button forgetButton = new Button();
+    readonly Button callsButton = new Button();
+    readonly Button micButton = new Button();
+    readonly bool canCall = AppIdentity.Present || Options.CallPicture;      // shown only when Windows would allow it
+    CallLink calls;
+    CallWindow callWindow;
+    string callOutput = "";
     readonly Label outputTitle = new Label();
     readonly Label hint = new Label();
     readonly PictureBox qr = new PictureBox();
@@ -176,9 +187,18 @@ class MainForm : Form
     DateTime lastDrop = DateTime.MinValue;
     bool closing;
 
+    // Opening the app again brings the running copy to the front.
+    public static string ShowSignal { get { return "PhoneAudioReceiver.Show" + (Options.Test ? "." + Options.Port : ""); } }
+    readonly EventWaitHandle showSignal = new EventWaitHandle(false, EventResetMode.AutoReset, ShowSignal);
+
     public MainForm()
     {
+        ThreadPool.RegisterWaitForSingleObject(showSignal, delegate
+        {
+            OnUi(delegate { if (callWindow == null || !callWindow.Visible) { Log.Write("Opened again"); Restore(); } });
+        }, null, -1, false);
         Log.Reset();
+        Log.Write("Phone Audio 1.2, calls " + (AppIdentity.Present ? "available" : "not available"));
         SuspendLayout();
         AutoScaleMode = AutoScaleMode.None;   // Place() scales every control instead
         ClientSize = new System.Drawing.Size(Px(420), Px(438));
@@ -223,6 +243,13 @@ class MainForm : Form
         Place(forgetButton, 216, 430, 180, 42);
         forgetButton.Click += OnForget;
 
+        StyleButton(callsButton, false);
+        StyleButton(micButton, false);
+        micButton.Text = CallWindow.MicButton;
+        Place(micButton, 216, 326, 180, 42);
+        micButton.Click += delegate { CallWindow.ShowMicSteps(this); };
+        callsButton.Click += delegate { SetCalls(calls == null || !calls.On); };
+
         Place(qr, 92, 184, 236, 236);
         qr.AccessibleName = "QR code to scan with the iPhone";
         reverseTimer.Interval = 2000;
@@ -246,7 +273,7 @@ class MainForm : Form
         hint.ForeColor = Text2;
 
         Controls.AddRange(new Control[] { title, detail, phoneList, mainButton, pairButton,
-                                          reverseButton, forgetButton, qr, outputTitle, outputName, outputButton, hint });
+                                          reverseButton, forgetButton, callsButton, micButton, qr, outputTitle, outputName, outputButton, hint });
         LayOut();
         ResumeLayout(false);
 
@@ -273,6 +300,8 @@ class MainForm : Form
             MediaDevice.DefaultAudioRenderDeviceChanged += OnDefaultOutputChanged;
             await ShowOutputAsync();
             if (Options.Reverse) StartReverse();
+            if (Options.CallPicture) ShowCall(new CallInfo { Id = "x", Who = "Alex Example", Status = Windows.ApplicationModel.Calls.PhoneCallStatus.Talking, OnPc = true });
+            if (canCall && (Options.Calls || File.Exists(CallsFile))) SetCalls(true);
             if (Options.Test) { Settle(); return; }
             await FindRadioAsync();
             StartWatcher();
@@ -290,6 +319,7 @@ class MainForm : Form
         closing = true;
         reverseTimer.Stop();
         if (server != null) server.Stop();
+        if (calls != null) calls.Stop();
         MediaDevice.DefaultAudioRenderDeviceChanged -= OnDefaultOutputChanged;
         if (radio != null) radio.StateChanged -= OnRadioChanged;
         if (watcher != null) { try { watcher.Stop(); } catch { } }
@@ -496,8 +526,47 @@ class MainForm : Form
             }
         }
         catch (Exception ex) { Log.Write("Output lookup: " + ex.Message); name = "Windows default output"; }
-        outputName.Text = name;
-        Log.Write("Output: " + name);
+        soundOutput = name;
+        try
+        {
+            string id = MediaDevice.GetDefaultAudioRenderId(AudioDeviceRole.Communications);
+            callOutput = string.IsNullOrEmpty(id) ? "" : (await DeviceInformation.CreateFromIdAsync(id)).Name;
+        }
+        catch (Exception ex) { Log.Write("Call output lookup: " + ex.Message); }
+        Log.Write("Output: " + name + (callOutput == name ? "" : ", calls: " + callOutput));
+        Render();
+    }
+
+    // ---------- calls ----------
+
+    static string CallsFile { get { return Path.Combine(Options.Data, "calls-on"); } }
+
+    void SetCalls(bool on)
+    {
+        if (calls == null)
+        {
+            calls = new CallLink();
+            calls.Changed += delegate { OnUi(delegate { ShowCall(calls.Current); Render(); }); };
+        }
+        try { if (on) { Directory.CreateDirectory(Options.Data); File.WriteAllText(CallsFile, ""); } else File.Delete(CallsFile); }
+        catch (Exception ex) { Log.Write("Calls setting: " + ex.Message); }
+        if (on) calls.Start(); else { CallLink c = calls; Task.Run(() => c.Stop()); }
+        Render();
+    }
+
+    void ShowCall(CallInfo c)
+    {
+        if (c == null && callWindow == null) return;
+        if (callWindow == null)
+        {
+            callWindow = new CallWindow { Icon = Icon };
+            callWindow.Answer += delegate { calls.Answer(); };
+            callWindow.Decline += delegate { calls.Decline(); };
+            callWindow.End += delegate { calls.End(); };
+            callWindow.Mute += delegate(bool on) { calls.Mute(on); };
+            callWindow.MoveCall += delegate(bool toPc) { calls.Move(toPc); };
+        }
+        callWindow.Render(c);
     }
 
     // ---------- the other way round: PC sound on the iPhone ----------
@@ -657,11 +726,16 @@ class MainForm : Form
     // Moves the shared controls into place for the direction in use.
     void LayOut()
     {
-        ClientSize = new System.Drawing.Size(Px(420), Px(reversed ? 520 : 438));
+        int extra = canCall ? 52 : 0;
+        ClientSize = new System.Drawing.Size(Px(420), Px(reversed ? 520 : 438 + extra + (canCall ? 16 : 0)));
+        Place(outputTitle, 24, 344 + extra, 260, 22);
+        Place(outputName, 24, 366 + extra, 268, canCall ? 44 : 24);
+        Place(outputButton, 296, 352 + extra, 100, 36);
+        callsButton.Visible = canCall && !reversed;
         Place(reverseButton, 24, reversed ? 430 : 274, reversed ? 180 : 372, 42);
-        Place(hint, 24, reversed ? 488 : 404, 380, 20);
+        Place(hint, 24, reversed ? 488 : 404 + extra + (canCall ? 16 : 0), 380, 20);
         foreach (Control c in new Control[] { outputTitle, outputName, outputButton }) c.Visible = !reversed;
-        if (reversed) { pairButton.Visible = false; phoneList.Visible = false; }
+        if (reversed) { micButton.Visible = false; pairButton.Visible = false; phoneList.Visible = false; }
         else { qr.Visible = false; forgetButton.Visible = false; }
     }
 
@@ -686,6 +760,10 @@ class MainForm : Form
     {
         if (reversed) { RenderReverse(); return; }
         reverseButton.Text = "Play PC sound on iPhone";
+        micButton.Visible = canCall && (Options.CallPicture || calls != null && calls.On && calls.Connected);
+        Place(callsButton, 24, 326, micButton.Visible ? 180 : 372, 42);
+        callsButton.Text = calls == null || !calls.On ? "Take iPhone calls on this PC" : calls.Connected ? "iPhone calls: on" : "iPhone calls: " + calls.State;
+        outputName.Text = soundOutput + (canCall && callOutput.Length > 0 && callOutput != soundOutput ? "\nCalls: " + callOutput : "");
         Color dot = Grey;
         string button = "Connect";
         bool enabled = true;
@@ -767,6 +845,7 @@ class MainForm : Form
     }
 
     Color dotColor = Grey;
+    string soundOutput = "Checking...";
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -776,7 +855,7 @@ class MainForm : Form
         using (SolidBrush b = new SolidBrush(dotColor))
             e.Graphics.FillEllipse(b, 26 * s, title.Top + (title.Height - 12 * s) / 2, 12 * s, 12 * s);
         using (Pen p = new Pen(Color.FromArgb(52, 56, 65)))
-            if (!reversed) e.Graphics.DrawLine(p, 24 * s, 332 * s, 396 * s, 332 * s);
+            if (!reversed) { float y = (canCall ? 384 : 332) * s; e.Graphics.DrawLine(p, 24 * s, y, 396 * s, y); }
     }
 
     async void OnMainButton(object sender, EventArgs e)
@@ -812,8 +891,8 @@ class MainForm : Form
 
     static readonly float DpiScale = GetDpiScale();
     static float GetDpiScale() { using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) return g.DpiX / 96F; }
-    static int Px(int value) { return (int)Math.Round(value * DpiScale); }
-    static void Place(Control c, int x, int y, int w, int h) { c.SetBounds(Px(x), Px(y), Px(w), Px(h)); }
+    public static int Px(int value) { return (int)Math.Round(value * DpiScale); }
+    public static void Place(Control c, int x, int y, int w, int h) { c.SetBounds(Px(x), Px(y), Px(w), Px(h)); }
 
     void OnUi(Action action)
     {
@@ -834,7 +913,7 @@ class MainForm : Form
         catch (Exception ex) { Log.Write("Open settings: " + ex.Message); }
     }
 
-    static void StyleButton(Button b, bool primary)
+    public static void StyleButton(Button b, bool primary)
     {
         b.FlatStyle = FlatStyle.Flat;
         b.FlatAppearance.BorderSize = primary ? 0 : 1;

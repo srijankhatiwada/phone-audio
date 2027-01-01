@@ -6,7 +6,7 @@ $meta = "$env:WINDIR\System32\WinMetadata"
 $gac  = "$env:WINDIR\Microsoft.NET\assembly\GAC_MSIL"
 
 $refs = @(
-    "$meta\Windows.Foundation.winmd", "$meta\Windows.Devices.winmd", "$meta\Windows.Media.winmd",
+    "$meta\Windows.Foundation.winmd", "$meta\Windows.Devices.winmd", "$meta\Windows.Media.winmd", "$meta\Windows.ApplicationModel.winmd",
     'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
     'System.Security.dll', 'Microsoft.CSharp.dll'
 )
@@ -18,7 +18,7 @@ foreach ($name in 'System.Runtime', 'System.Threading.Tasks', 'System.Runtime.In
 $cscArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', "/out:$Out",
              "/win32manifest:$PSScriptRoot\app.manifest",
              "/resource:$PSScriptRoot\reverse\listen.html,listen.html", "/resource:$PSScriptRoot\reverse\player.js,player.js") + ($refs | ForEach-Object { "/r:$_" }) +
-           "$PSScriptRoot\PhoneAudio.cs" + (Get-ChildItem "$PSScriptRoot\reverse\*.cs").FullName
+           "$PSScriptRoot\PhoneAudio.cs" + (Get-ChildItem "$PSScriptRoot\reverse\*.cs", "$PSScriptRoot\calls\*.cs").FullName
 & "$fw\csc.exe" $cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 "Built $Out"

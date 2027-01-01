@@ -8,7 +8,9 @@ It turns your Windows PC into a Bluetooth speaker for your iPhone, so the sound 
 
 No unplugging. No adapters. Nothing to install on the phone.
 
-**New in 1.1:** it also works the other way. One button plays your PC's sound on your iPhone.
+It also works the other way: one button plays your PC's sound on your iPhone.
+
+**New in 1.2:** [take iPhone calls on your PC](#take-iphone-calls-on-your-pc). This one needs extra setup.
 
 ### [Download PhoneAudio.exe](https://github.com/srijankhatiwada/phone-audio/releases/latest/download/PhoneAudio.exe)
 
@@ -60,12 +62,45 @@ Click **Stop and go back** to hear the iPhone on your PC again.
 
 > This part is new, and it works on a real iPhone. If something doesn't work on yours, please [open an issue](https://github.com/srijankhatiwada/phone-audio/issues).
 
+## Take iPhone calls on your PC
+
+Windows keeps calls separate from music, and only lets registered apps handle them. So this part is off until you set it up.
+
+![The call window](docs/call.png)
+
+### Set it up once
+
+1. **Download [PhoneAudio-with-calls.zip](https://github.com/srijankhatiwada/phone-audio/releases/latest/download/PhoneAudio-with-calls.zip)** and unzip it somewhere permanent. Don't move the folder afterwards.
+2. **Turn on Developer Mode.** Open Windows **Settings**, search for **Developer Mode** and turn it on.
+3. **Close Phone Audio**, open PowerShell in the unzipped folder and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\calls\enable-calls.ps1
+```
+
+4. **Open `PhoneAudio.exe`** from that folder and click **Take iPhone calls on this PC**.
+
+> **Developer Mode lowers a protection.** Windows will then let other apps be registered without the usual signature check. Keep it on only if you're comfortable with that. Microsoft's own [Phone Link](https://support.microsoft.com/help/4531605) can also take iPhone calls and doesn't need it.
+
+### During a call
+
+- The call's sound moves to the PC by itself. A small window lets you **answer, decline, mute, end** the call, or **move it back to the iPhone**.
+- **To keep using the iPhone's microphone,** open Control Center on the iPhone during the call, tap the call controls, and choose **iPhone Microphone** next to **Audio Input**. This needs iOS 26 or later. Only the iPhone can change this, so the **Use iPhone mic** button shows you the steps.
+- **Video stays on the iPhone.** Only the sound moves.
+
+### What has been tested
+
+Calls from a real iPhone have been taken on one Windows 11 PC. Choosing the iPhone's microphone, FaceTime, WhatsApp and other PCs haven't been confirmed yet. If you try one, please [tell us how it went](https://github.com/srijankhatiwada/phone-audio/issues).
+
+To undo it, run the same command with `-Remove` at the end, then turn off Developer Mode.
+
 ## What you need
 
 - A 64-bit PC with Windows 11, or Windows 10 version 2004 or later
 - Bluetooth on the PC
 - An iPhone
 - For PC sound on the iPhone: the same Wi-Fi for both
+- For calls: Windows 11 with Developer Mode on
 
 Other phones that play audio over Bluetooth should work too, but only an iPhone has been tested.
 
@@ -73,7 +108,7 @@ Other phones that play audio over Bluetooth should work too, but only an iPhone 
 
 - **Keep the app open while you listen.** Minimize it and it hides in the system tray.
 - **There is a short delay.** That's how Bluetooth audio works, and the app can't remove it. Music is fine. Fast games will feel out of sync.
-- **It plays media, not phone calls.**
+- **It plays media, not phone calls,** unless you [set up calls](#take-iphone-calls-on-your-pc).
 - **Wired headphones work best.** Bluetooth headphones can work too, but they add more delay and may stutter.
 
 ## Something not working?
@@ -84,6 +119,8 @@ Other phones that play audio over Bluetooth should work too, but only an iPhone 
 | The app says "Waiting for your phone" | Tap your PC's name in the iPhone's Bluetooth list, or click **Try again** |
 | It's connected, but there's no sound | Check the volume on both devices, then click **Change** and choose your headphones |
 | The sound stutters | Move the phone closer to the PC, and use 5 GHz Wi-Fi if you can |
+| Calls stay at "Waiting for your iPhone" | Close Phone Link, which may be using the iPhone's calls, then turn the button off and on |
+| The other person can't hear you | Choose a microphone in Windows **Settings > System > Sound > Input**, or use the iPhone's |
 | PC sound crackles on the iPhone | Turn on **Smoother sound, more delay** on the iPhone page |
 | The iPhone page won't load | Check that both are on the same Wi-Fi. Guest Wi-Fi often blocks devices from reaching each other |
 | It worked before, but won't connect now | Remove the iPhone in Windows and the PC on the iPhone, then pair again |
@@ -114,7 +151,9 @@ It uses the Windows [`AudioPlaybackConnection`](https://learn.microsoft.com/uwp/
 - It's off until you click the button, and nothing is recorded or sent to the internet.
 - **Forget phones** removes every phone you've let in.
 
-The Bluetooth part and the window are in [PhoneAudio.cs](PhoneAudio.cs). The Wi-Fi part is in [reverse](reverse), and its checks are in [tests](tests).
+**Calls** use the Windows [`PhoneLineTransportDevice`](https://learn.microsoft.com/uwp/api/windows.applicationmodel.calls.phonelinetransportdevice) API. Names and numbers are only shown in the call window, and never written to the log.
+
+The Bluetooth part and the window are in [PhoneAudio.cs](PhoneAudio.cs). Calls are in [calls](calls). The Wi-Fi part is in [reverse](reverse), and its checks are in [tests](tests).
 
 ## License
 
