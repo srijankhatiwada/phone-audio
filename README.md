@@ -58,7 +58,7 @@ Click **Stop and go back** to hear the iPhone on your PC again.
 - **Keep the page open and the screen on.** The iPhone may stop the sound when it locks.
 - **There is a small delay.** Music is fine, but videos may look slightly out of sync.
 
-> This part is new. It has been measured from end to end on a PC, with Edge in place of Safari, but not yet fully tested on a real iPhone. If something doesn't work, please [open an issue](https://github.com/srijankhatiwada/phone-audio/issues).
+> This part is new, and it works on a real iPhone. If something doesn't work on yours, please [open an issue](https://github.com/srijankhatiwada/phone-audio/issues).
 
 ## What you need
 
