@@ -84,3 +84,7 @@ Windows can receive Bluetooth audio, but it has no button to turn that on. Phone
 It uses the Windows [`AudioPlaybackConnection`](https://learn.microsoft.com/uwp/api/windows.media.audio.audioplaybackconnection) API. Windows handles the audio and plays it through your default output. The app itself never records it or sends it anywhere.
 
 All the code is in one file: [PhoneAudio.cs](PhoneAudio.cs).
+
+## License
+
+[MIT](LICENSE). Use it, change it and share it. Just keep the copyright and license notice.
